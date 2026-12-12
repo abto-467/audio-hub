@@ -146,6 +146,7 @@ DEFAULTS = {
     "buffer": 600,
     "bitrate": "128K",
     "audio_dup": False,
+    "sync_tablet_vol": True,
     "tray_hinted": False,
 }
 
@@ -616,6 +617,11 @@ class Hub:
         self._last_err_hint = ""
         self._resume_pending = False
         self._lock = threading.Lock()
+        self._vol_proc = None
+        self._vol_gen = 0
+        self._tablet_vol = None   # (cur, vmin, vmax, seq)
+        self._tablet_vol_seq = 0
+        self.on_tablet_vol = None
 
     # ---------- 状态查询
     def alive(self):
@@ -696,6 +702,7 @@ class Hub:
         self._resume_pending = True
 
     def _kill(self):
+        self._stop_vol_watcher()
         p = self.proc
         self.proc = None
         self.conn_mode = ""
@@ -723,6 +730,7 @@ class Hub:
         log("收到系统关机通知，执行快速收尾", "WARN")
         self.shutting = True
         self.enabled = False
+        self._stop_vol_watcher()
         p = self.proc
         self.proc = None
         if p is not None:
@@ -1070,7 +1078,126 @@ class Hub:
         threading.Thread(
             target=hide_process_windows, args=(p.pid,), name="hide-win", daemon=True
         ).start()
+        if self.cfg.get("sync_tablet_vol", True):
+            self._start_vol_watcher(serial)
         return True, ""
+
+    # ---------- 平板媒体音量实时同步（持久 adb shell 管道，零轮询进程开销）
+    def get_tablet_vol(self):
+        with self._lock:
+            return self._tablet_vol
+
+    def set_vol_sync(self, enabled):
+        self.cfg["sync_tablet_vol"] = bool(enabled)
+        if enabled:
+            if self.alive() and self.active_serial:
+                self._start_vol_watcher(self.active_serial)
+        else:
+            self._stop_vol_watcher()
+
+    def _stop_vol_watcher(self):
+        with self._lock:
+            self._vol_gen += 1
+            vp = self._vol_proc
+            self._vol_proc = None
+        if vp is not None:
+            try:
+                if vp.poll() is None:
+                    vp.terminate()
+                    try:
+                        vp.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        vp.kill()
+            except Exception:
+                pass
+            for stream in (getattr(vp, "stdin", None), getattr(vp, "stdout", None)):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+
+    def _start_vol_watcher(self, serial):
+        if not serial or not os.path.isfile(ADB) or self.shutting:
+            return
+        self._stop_vol_watcher()
+        with self._lock:
+            gen = self._vol_gen
+        shell_cmd = (
+            'p=""; while true; do '
+            'v=$(cmd media_session volume --stream 3 --get 2>/dev/null '
+            '|| media volume --stream 3 --get 2>/dev/null); '
+            'v=$(printf "%s\\n" "$v" | grep "volume is "); '
+            'if [ -n "$v" ] && [ "$v" != "$p" ]; then p="$v"; echo "$v"; fi; '
+            'sleep 0.35; done'
+        )
+
+        def watch():
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            vp = None
+            try:
+                vp = subprocess.Popen(
+                    [ADB, "-s", serial, "shell", shell_cmd],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=1,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=_NO_WIN,
+                    startupinfo=si,
+                )
+            except Exception as e:
+                log("启动平板音量监听失败: %r" % (e,), "WARN")
+                return
+            with self._lock:
+                if gen != self._vol_gen or self.shutting:
+                    try:
+                        vp.terminate()
+                    except Exception:
+                        pass
+                    return
+                self._vol_proc = vp
+            pat = re.compile(r"volume\s+is\s+(\d+)\s+in\s+range\s+\[(\d+)\.\.(\d+)\]")
+            log("已启动平板音量实时同步 (%s)" % serial)
+            try:
+                for raw in vp.stdout:
+                    with self._lock:
+                        if gen != self._vol_gen or self.shutting:
+                            break
+                    m = pat.search(raw)
+                    if not m:
+                        continue
+                    cur, vmin, vmax = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                    if vmax <= vmin:
+                        continue
+                    with self._lock:
+                        if gen != self._vol_gen:
+                            break
+                        self._tablet_vol_seq += 1
+                        self._tablet_vol = (cur, vmin, vmax, self._tablet_vol_seq)
+                        cb = self.on_tablet_vol
+                    if cb is not None:
+                        try:
+                            cb()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    if vp.stdout is not None:
+                        vp.stdout.close()
+                except Exception:
+                    pass
+                with self._lock:
+                    if self._vol_proc is vp:
+                        self._vol_proc = None
+
+        threading.Thread(target=watch, name="tablet-vol", daemon=True).start()
 
     def _drain_output(self, proc):
         """持续读取 scrcpy 输出，提取错误原因与音频抖动事件。"""
@@ -1109,6 +1236,8 @@ class Hub:
             except Exception:
                 pass
             rc = proc.poll()
+            if self.proc is proc:
+                self._stop_vol_watcher()
             if rc is not None and not self.shutting and self.enabled:
                 log("scrcpy 退出 (code=%s, hint=%s)" % (rc, self._last_err_hint or "无"), "WARN")
 
@@ -3142,7 +3271,7 @@ class Tray:
 
 
 # ------------------------------------------------------------------ 悬浮面板 UI
-CW, CH_BASE, CH_SET = 328, 148, 398
+CW, CH_BASE, CH_SET = 328, 148, 432
 MW, MH = 248, 38
 
 FADER_X0, FADER_X1 = 64, 266
@@ -3170,6 +3299,9 @@ class Panel(tk.Tk):
 
         self.sess = None
         self.last_pid = None
+        self._last_tablet_vol_seq = 0
+        self._pending_tablet_vol = None
+        self.hub.on_tablet_vol = self._on_tablet_vol_event
         self.hits = []
         self.hover = None
         self.drag_mode = None
@@ -3502,6 +3634,7 @@ class Panel(tk.Tk):
             self.endpoint_name,
             int(self.cfg.get("buffer", 600)),
             bool(self.cfg.get("audio_dup", False)),
+            bool(self.cfg.get("sync_tablet_vol", True)),
             bool(self.cfg.get("mini_tb_avoid", True)),
             self.cfg.get("mini_tb_x"),
             self.cfg.get("tablet_net", ""),
@@ -3849,8 +3982,20 @@ class Panel(tk.Tk):
         cv.glass_knob((knob_x, r2), 8.4 if dup_hov else 8.0, active=dup or dup_hov, blue=dup)
         self.hits.append(("dup", (264, r2 - 14, 314, r2 + 14), None))
 
-        # Row 3: 玻璃透明度调节
-        r3 = 238
+        # Row 3: 同步平板音量开关（调整平板音量实时改变串流音量与面板滑条）
+        r_sync = 238
+        cv.text((18, r_sync + 0.5), "同步平板音量", 10, pal["text"], True, "lm")
+        cv.text((104, r_sync + 0.5), "跟随平板调节", 9, pal["text_dim"], False, "lm")
+        vsync = bool(self.cfg.get("sync_tablet_vol", True))
+        vs_hov = self.hover == ("vol_sync", None)
+        cv.glass_pill((268, r_sync - 10.5, 310, r_sync + 10.5), 10.5,
+                      style="switch_on" if vsync else "sunken", raised=False)
+        vs_x = 299 if vsync else 279
+        cv.glass_knob((vs_x, r_sync), 8.4 if vs_hov else 8.0, active=vsync or vs_hov, blue=vsync)
+        self.hits.append(("vol_sync", (264, r_sync - 14, 314, r_sync + 14), None))
+
+        # Row 4: 玻璃透明度调节
+        r3 = 272
         cv.text((18, r3 + 0.5), "透明度", 10, pal["text"], True, "lm")
         self._mini_glass_slider(
             cv, pal, "clear", (SET_SLIDER_X0, r3 - 10, SET_SLIDER_X1, r3 + 10), self.glass_clear
@@ -3858,8 +4003,8 @@ class Panel(tk.Tk):
         cv.text((310, r3 + 0.5), "%d%%" % int(round(self.glass_clear * 100)),
                 9.5, pal["text_sub"], True, "rm")
 
-        # Row 4: 背景磨砂度调节
-        r4 = 270
+        # Row 5: 背景磨砂度调节
+        r4 = 304
         cv.text((18, r4 + 0.5), "磨砂度", 10, pal["text"], True, "lm")
         self._mini_glass_slider(
             cv, pal, "blur", (SET_SLIDER_X0, r4 - 10, SET_SLIDER_X1, r4 + 10), self.glass_blur
@@ -3867,8 +4012,8 @@ class Panel(tk.Tk):
         cv.text((310, r4 + 0.5), "%d%%" % int(round(self.glass_blur * 100)),
                 9.5, pal["text_sub"], True, "rm")
 
-        # Row 5: 任务栏横向位置微调滑条（展开态也可随时精确设定缩小后的停靠位置）
-        r5 = 302
+        # Row 6: 任务栏横向位置微调滑条（展开态也可随时精确设定缩小后的停靠位置）
+        r5 = 336
         cv.text((18, r5 + 0.5), "任务栏位置", 10, pal["text"], True, "lm")
         tb_ratio = self._tb_pos_ratio()
         self._mini_glass_slider(
@@ -3878,8 +4023,8 @@ class Panel(tk.Tk):
         cv.text((310, r5 + 0.5), "%s %d%%" % (pos_lbl, int(round(tb_ratio * 100))),
                 9.0, pal["text_sub"], True, "rm")
 
-        # Row 6: 自动避让任务栏组件（TaskbarLyrics 隐藏时亦预留位置）
-        r6 = 336
+        # Row 7: 自动避让任务栏组件（TaskbarLyrics 隐藏时亦预留位置）
+        r6 = 370
         cv.text((18, r6 + 0.5), "任务栏避让", 10, pal["text"], True, "lm")
         cv.text((94, r6 + 0.5), "避让歌词/图标", 9, pal["text_dim"], False, "lm")
         avoid = bool(self.cfg.get("mini_tb_avoid", True))
@@ -3890,8 +4035,8 @@ class Panel(tk.Tk):
         cv.glass_knob((av_x, r6), 8.4 if av_hov else 8.0, active=avoid or av_hov, blue=avoid)
         self.hits.append(("tb_avoid", (264, r6 - 14, 314, r6 + 14), None))
 
-        # Row 7: 连接目标 + 透明底折射“重连 / 重启 / 日志”按钮
-        r7 = 372
+        # Row 8: 连接目标 + 透明底折射“重连 / 重启 / 日志”按钮
+        r7 = 406
         addr = self.hub.active_serial or self.cfg.get("tablet_net", "未配置")
         cv.text((18, r7 + 0.5), cv.fit_text(addr, 126, 9.0), 9.0,
                 pal["text_sub"], False, "lm")
@@ -4025,6 +4170,8 @@ class Panel(tk.Tk):
             self._set_buffer(key)
         elif kind == "dup":
             self._toggle_dup()
+        elif kind == "vol_sync":
+            self._toggle_vol_sync()
         elif kind == "retry":
             self.hub.retry()
             self.render(force=True)
@@ -4125,7 +4272,43 @@ class Panel(tk.Tk):
         self._poke_active(0.8)
         self._nudge_vol(0.02 if e.delta > 0 else -0.02)
 
+    def _ack_tablet_vol(self):
+        self._pending_tablet_vol = None
+        tv = self.hub.get_tablet_vol()
+        if tv is not None:
+            self._last_tablet_vol_seq = tv[3]
+
+    def _on_tablet_vol_event(self):
+        try:
+            self.after(0, self._apply_tablet_vol)
+        except Exception:
+            pass
+
+    def _apply_tablet_vol(self):
+        if not bool(self.cfg.get("sync_tablet_vol", True)) or self.drag_mode == "slider":
+            return
+        tv = self.hub.get_tablet_vol()
+        if tv is None:
+            return
+        cur, vmin, vmax, seq = tv
+        if seq == self._last_tablet_vol_seq:
+            return
+        self._last_tablet_vol_seq = seq
+        ratio = clamp((cur - vmin) / float(max(1, vmax - vmin)))
+        is_muted = (cur <= vmin)
+        self.vol = pos_of(ratio)
+        self.muted = is_muted
+        if self.sess is not None and write_volume(self.sess, ratio):
+            write_mute(self.sess, is_muted)
+            self._pending_tablet_vol = None
+        else:
+            self._pending_tablet_vol = (ratio, is_muted)
+        self._poke_active(0.8)
+        self._schedule_save()
+        self.render(force=True)
+
     def _nudge_vol(self, delta):
+        self._ack_tablet_vol()
         self.vol = clamp(self.vol + delta)
         if self.muted and delta > 0:
             self.muted = False
@@ -4135,6 +4318,7 @@ class Panel(tk.Tk):
         self.render(force=True)
 
     def _set_slider(self, x):
+        self._ack_tablet_vol()
         x0, x1 = self.spx
         self.vol = clamp((x - x0) / float(x1 - x0))
         self.anim_vol = self.vol
@@ -4199,6 +4383,7 @@ class Panel(tk.Tk):
         self.render(force=True)
 
     def toggle_mute(self):
+        self._ack_tablet_vol()
         self.muted = not self.muted
         write_mute(self.sess, self.muted)
         self._save()
@@ -4223,6 +4408,15 @@ class Panel(tk.Tk):
         self.cfg["audio_dup"] = not bool(self.cfg.get("audio_dup", False))
         save_cfg(self.cfg)
         self.hub.restart()
+        self.render(force=True)
+
+    def _toggle_vol_sync(self):
+        enabled = not bool(self.cfg.get("sync_tablet_vol", True))
+        self.cfg["sync_tablet_vol"] = enabled
+        save_cfg(self.cfg)
+        self.hub.set_vol_sync(enabled)
+        if not enabled:
+            self._pending_tablet_vol = None
         self.render(force=True)
 
     def open_log(self):
@@ -4381,8 +4575,20 @@ class Panel(tk.Tk):
             self.last_pid = None
         elif pid != self.last_pid:
             self.last_pid = pid
+            if self._pending_tablet_vol is not None:
+                ratio, is_muted = self._pending_tablet_vol
+                self.vol = pos_of(ratio)
+                self.muted = is_muted
+                self._pending_tablet_vol = None
             write_volume(self.sess, act_of(self.vol))
             write_mute(self.sess, self.muted)
+        elif self._pending_tablet_vol is not None:
+            ratio, is_muted = self._pending_tablet_vol
+            self.vol = pos_of(ratio)
+            self.muted = is_muted
+            if write_volume(self.sess, ratio):
+                write_mute(self.sess, is_muted)
+                self._pending_tablet_vol = None
         elif self.drag_mode != "slider":
             try:
                 self.vol = clamp(pos_of(self.sess.SimpleAudioVolume.GetMasterVolume()))
