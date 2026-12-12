@@ -1,0 +1,16 @@
+# 运行时生成与个人配置
+audio_hub.json
+audio_hub.log
+audio_hub.log.*
+.audio_hub_show
+panel_screenshot.png
+
+# Python / 打包产物
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+
+# 外部工具（Release 便携包内置，源码仓库不提交二进制）
+tools/scrcpy-win64-*/
