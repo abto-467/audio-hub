@@ -55,3 +55,7 @@ build_exe.bat
 
 ## 致谢
 - 音频转发底层基于开源项目 [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy)。
+
+## License
+
+[MITNC-1.0](LICENSE) © Abto-467
